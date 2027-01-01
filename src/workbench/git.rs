@@ -403,10 +403,13 @@ impl GitState {
                         );
                         ui.add_space(6.0);
                     }
+                    let git_bin_name = if cfg!(windows) { "git.exe" } else { "git" };
                     ui.label(
-                        RichText::new("Git CLI (`git.exe`) was not found on PATH. `.git/HEAD` branch tracking remains active natively.")
-                            .size(12.0)
-                            .color(theme.muted_fg),
+                        RichText::new(format!(
+                            "Git CLI (`{git_bin_name}`) was not found on PATH. `.git/HEAD` branch tracking remains active natively."
+                        ))
+                        .size(12.0)
+                        .color(theme.muted_fg),
                     );
                 });
             return action;

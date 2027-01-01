@@ -897,7 +897,7 @@ impl CowCodeApp {
                 self.panel.active_tab = BottomTab::Terminal;
                 self.toggle_panel(Some(true));
                 self.terminal.new_session(
-                    ShellKind::PowerShell,
+                    ShellKind::default_for_os(),
                     self.workspace_root.as_deref(),
                     ctx.clone(),
                 );
@@ -1097,7 +1097,8 @@ impl CowCodeApp {
             .terminal
             .sessions
             .get(self.terminal.active_idx)
-            .is_none_or(|s| s.shell == ShellKind::PowerShell);
+            .map_or_else(ShellKind::default_for_os, |s| s.shell)
+            == ShellKind::PowerShell;
         let python_cmd = pick_python_runner();
         let (run_cwd, cmd) = resolve_non_cpp_run_target(
             active_other.as_deref(),
@@ -1568,11 +1569,16 @@ impl CowCodeApp {
                             self.run_command(&ctx, "terminal.new");
                             ui.close();
                         }
-                        if menu_item(ui, "New Command Prompt", "") {
+                        let secondary_label = if cfg!(windows) {
+                            "New Command Prompt"
+                        } else {
+                            "New POSIX Shell (sh)"
+                        };
+                        if menu_item(ui, secondary_label, "") {
                             self.panel.active_tab = BottomTab::Terminal;
                             self.toggle_panel(Some(true));
                             self.terminal.new_session(
-                                ShellKind::Cmd,
+                                ShellKind::secondary_for_os(),
                                 self.workspace_root.as_deref(),
                                 ctx.clone(),
                             );
@@ -3688,7 +3694,8 @@ impl eframe::App for CowCodeApp {
                             .terminal
                             .sessions
                             .get(self.terminal.active_idx)
-                            .is_none_or(|s| s.shell == ShellKind::PowerShell);
+                            .map_or_else(ShellKind::default_for_os, |s| s.shell)
+                            == ShellKind::PowerShell;
                         let inner = if is_ps {
                             format!("& {}", quote_shell_path(true, &exe))
                         } else {
@@ -4256,20 +4263,35 @@ fn has_exe_on_path(bin: &str) -> bool {
 }
 
 fn pick_python_runner() -> &'static str {
-    if has_exe_on_path("python") {
-        "python"
-    } else if has_exe_on_path("py") {
-        "py"
-    } else {
-        "python"
+    #[cfg(windows)]
+    {
+        if has_exe_on_path("python") {
+            "python"
+        } else if has_exe_on_path("py") {
+            "py"
+        } else {
+            "python"
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if has_exe_on_path("python3") {
+            "python3"
+        } else if has_exe_on_path("python") {
+            "python"
+        } else {
+            "python3"
+        }
     }
 }
 
 fn quote_shell_path(is_ps: bool, path: &Path) -> String {
     if is_ps {
         format!("'{}'", path.to_string_lossy().replace('\'', "''"))
-    } else {
+    } else if cfg!(windows) {
         format!("\"{}\"", path.display())
+    } else {
+        format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
     }
 }
 
@@ -4279,7 +4301,11 @@ fn wrap_shell_dir_cmd(is_ps: bool, cwd: Option<&Path>, inner: &str) -> String {
             let dir_esc = dir.to_string_lossy().replace('\'', "''");
             format!("Set-Location -LiteralPath '{dir_esc}'; {inner}")
         }
-        (false, Some(dir)) => format!("cd /d \"{}\" && {inner}", dir.display()),
+        (false, Some(dir)) if cfg!(windows) => format!("cd /d \"{}\" && {inner}", dir.display()),
+        (false, Some(dir)) => {
+            let dir_esc = dir.to_string_lossy().replace('\'', "'\\''");
+            format!("cd -- '{dir_esc}' && {inner}")
+        }
         (_, None) => inner.to_string(),
     }
 }
@@ -4399,9 +4425,10 @@ fn resolve_non_cpp_run_target(
                     return (Some(cargo_root), cmd);
                 }
                 let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("main");
+                let suffix = if cfg!(windows) { ".exe" } else { "" };
                 let exe = std::env::temp_dir()
                     .join("cowcode_rust_bin")
-                    .join(format!("{stem}.exe"));
+                    .join(format!("{stem}{suffix}"));
                 if let Some(parent) = exe.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
@@ -4651,6 +4678,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn breadcrumb_segments_skip_windows_root_backslash_and_strip_prefix() {
         assert_eq!(
@@ -4676,15 +4704,38 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn breadcrumb_segments_handle_unix_paths_and_strip_prefix() {
+        assert_eq!(
+            breadcrumb_segments(Path::new("/home/user/proj/cow.cpp"), None),
+            vec!["/", "home", "user", "proj", "cow.cpp"]
+        );
+        assert_eq!(
+            breadcrumb_segments(
+                Path::new("/home/user/proj/src/main.rs"),
+                Some(Path::new("/home/user/proj"))
+            ),
+            vec!["src", "main.rs"]
+        );
+    }
+
     #[test]
     fn active_python_or_script_is_not_hijacked_by_workspace_cargo_toml() {
         let cargo_ws = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let py_file = Path::new(r"C:\Users\mayan\Documents\hello.py");
+        let docs_dir = if cfg!(windows) {
+            Path::new(r"C:\Users\mayan\Documents")
+        } else {
+            Path::new("/tmp/cowcode_docs")
+        };
+        let py_file = docs_dir.join("hello.py");
+        let is_ps = cfg!(windows);
+        let py_bin = if cfg!(windows) { "python" } else { "python3" };
         let (cwd, cmd) =
-            resolve_non_cpp_run_target(Some(py_file), Some(cargo_ws), "cargo run", true, "python");
-        assert_eq!(cwd.as_deref(), Some(Path::new(r"C:\Users\mayan\Documents")));
+            resolve_non_cpp_run_target(Some(&py_file), Some(cargo_ws), "cargo run", is_ps, py_bin);
+        assert_eq!(cwd.as_deref(), Some(docs_dir));
         assert!(
-            cmd.contains("python 'C:\\Users\\mayan\\Documents\\hello.py'"),
+            cmd.contains(&format!("{py_bin} '{}'", py_file.display())),
             "unexpected command: {cmd}"
         );
         assert!(
@@ -4694,16 +4745,19 @@ mod tests {
 
         let js_file = cargo_ws.join("demo.js");
         let (_, js_cmd) =
-            resolve_non_cpp_run_target(Some(&js_file), Some(cargo_ws), "cargo run", true, "python");
+            resolve_non_cpp_run_target(Some(&js_file), Some(cargo_ws), "cargo run", is_ps, py_bin);
         let expected_js = format!("node '{}'", js_file.display());
         assert!(js_cmd.contains(&expected_js), "unexpected js cmd: {js_cmd}");
         assert!(!js_cmd.contains("cargo run"));
 
         // Standalone .rs outside a Cargo crate uses rustc instead of an unrelated workspace Cargo.toml
-        let solo_rs = Path::new(r"C:\Users\mayan\Documents\solo.rs");
+        let solo_rs = docs_dir.join("solo.rs");
         let (_, rs_cmd) =
-            resolve_non_cpp_run_target(Some(solo_rs), Some(cargo_ws), "cargo run", true, "python");
-        assert!(rs_cmd.contains("rustc 'C:\\Users\\mayan\\Documents\\solo.rs'"));
+            resolve_non_cpp_run_target(Some(&solo_rs), Some(cargo_ws), "cargo run", is_ps, py_bin);
+        assert!(
+            rs_cmd.contains(&format!("rustc '{}'", solo_rs.display())),
+            "unexpected rs cmd: {rs_cmd}"
+        );
         assert!(!rs_cmd.contains("cargo run"));
 
         // .rs inside the Cargo crate itself still uses cargo run
@@ -4712,8 +4766,8 @@ mod tests {
             Some(&crate_rs),
             Some(cargo_ws),
             "cargo run",
-            true,
-            "python",
+            is_ps,
+            py_bin,
         );
         assert_eq!(crate_cwd.as_deref(), Some(cargo_ws));
         assert!(crate_cmd.contains("cargo run"));

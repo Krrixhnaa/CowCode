@@ -180,6 +180,63 @@ pub fn local_datetime_and_next_ms() -> (String, String, u64) {
     }
     #[cfg(not(windows))]
     {
+        #[cfg(unix)]
+        {
+            use std::ffi::{c_char, c_int, c_long};
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            #[repr(C)]
+            struct Tm {
+                tm_sec: c_int,
+                tm_min: c_int,
+                tm_hour: c_int,
+                tm_mday: c_int,
+                tm_mon: c_int,
+                tm_year: c_int,
+                tm_wday: c_int,
+                tm_yday: c_int,
+                tm_isdst: c_int,
+                tm_gmtoff: c_long,
+                tm_zone: *const c_char,
+            }
+
+            unsafe extern "C" {
+                fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
+            }
+
+            const MONTHS: [&str; 12] = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let dur = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            let secs = dur.as_secs() as c_long;
+            let ms = dur.subsec_millis() as u64;
+            let mut tm = Tm {
+                tm_sec: 0,
+                tm_min: 0,
+                tm_hour: 0,
+                tm_mday: 1,
+                tm_mon: 0,
+                tm_year: 0,
+                tm_wday: 0,
+                tm_yday: 0,
+                tm_isdst: 0,
+                tm_gmtoff: 0,
+                tm_zone: std::ptr::null(),
+            };
+            let ok = unsafe { !localtime_r(&raw const secs, &raw mut tm).is_null() };
+            if ok {
+                let mon = MONTHS.get(tm.tm_mon as usize).copied().unwrap_or("Jan");
+                let full = format!(
+                    "{:02} {} {:02}:{:02}:{:02}",
+                    tm.tm_mday, mon, tm.tm_hour, tm.tm_min, tm.tm_sec
+                );
+                let short = format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+                let ms_next = (1000u64).saturating_sub(ms).clamp(50, 1000);
+                return (full, short, ms_next);
+            }
+        }
         ("01 Jan 00:00:00".to_string(), "00:00:00".to_string(), 1000)
     }
 }
@@ -190,5 +247,18 @@ pub fn trim_process_working_set() {
     unsafe {
         let proc = GetCurrentProcess();
         let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_datetime_and_next_ms;
+
+    #[test]
+    fn local_datetime_formats_cleanly() {
+        let (full, short, ms_next) = local_datetime_and_next_ms();
+        assert_eq!(full.len(), 15);
+        assert_eq!(short.len(), 8);
+        assert!((50..=1000).contains(&ms_next));
     }
 }

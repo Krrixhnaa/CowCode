@@ -101,10 +101,13 @@ impl CppToolchain {
         }
         candidates.push((PathBuf::from(r"C:\rustVScode\toolchain"), true));
 
+        let gxx_name = if cfg!(windows) { "g++.exe" } else { "g++" };
+        let gcc_name = if cfg!(windows) { "gcc.exe" } else { "gcc" };
+
         for (root, bundled) in candidates {
             let bin = root.join("bin");
-            let gxx = bin.join("g++.exe");
-            let gcc = bin.join("gcc.exe");
+            let gxx = bin.join(gxx_name);
+            let gcc = bin.join(gcc_name);
             if gxx.is_file() && gcc.is_file() {
                 return Some(Self {
                     bin_dir: bin,
@@ -115,29 +118,38 @@ impl CppToolchain {
             }
         }
 
-        // System PATH fallback if portable folder was moved
-        let mut probe = Command::new("g++");
-        probe.arg("--version");
-        #[cfg(windows)]
-        probe.creation_flags(CREATE_NO_WINDOW);
-        if probe.output().is_ok_and(|o| o.status.success()) {
-            return Some(Self {
-                bin_dir: PathBuf::new(),
-                gxx_path: PathBuf::from("g++"),
-                gcc_path: PathBuf::from("gcc"),
-                is_bundled: false,
-            });
+        // System PATH fallback if portable folder was moved or running on Linux
+        let sys_candidates: &[(&str, &str)] = if cfg!(windows) {
+            &[("g++", "gcc")]
+        } else {
+            &[("g++", "gcc"), ("clang++", "clang")]
+        };
+        for &(cxx, cc) in sys_candidates {
+            let mut probe = Command::new(cxx);
+            probe.arg("--version");
+            #[cfg(windows)]
+            probe.creation_flags(CREATE_NO_WINDOW);
+            if probe.output().is_ok_and(|o| o.status.success()) {
+                return Some(Self {
+                    bin_dir: PathBuf::new(),
+                    gxx_path: PathBuf::from(cxx),
+                    gcc_path: PathBuf::from(cc),
+                    is_bundled: false,
+                });
+            }
         }
         None
     }
 
     fn apply_env(&self, cmd: &mut Command) {
         if !self.bin_dir.as_os_str().is_empty() {
-            let existing = std::env::var_os("PATH").unwrap_or_default();
-            let mut combined = self.bin_dir.as_os_str().to_os_string();
-            combined.push(";");
-            combined.push(existing);
-            cmd.env("PATH", combined);
+            let mut paths = vec![self.bin_dir.clone()];
+            if let Some(existing) = std::env::var_os("PATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(paths) {
+                cmd.env("PATH", joined);
+            }
         }
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -341,29 +353,35 @@ impl CppEngine {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("program");
+            let suffix = if cfg!(windows) { ".exe" } else { "" };
             let out_exe = if place_beside_source {
                 source_path
                     .parent()
                     .unwrap_or_else(|| Path::new("."))
-                    .join(format!("{stem}.exe"))
+                    .join(format!("{stem}{suffix}"))
             } else {
                 let build_dir = std::env::temp_dir().join("cowcode_cpp_bin");
                 let _ = fs::create_dir_all(&build_dir);
                 // Clean up stale temp binaries from finished runs while safely skipping locked active ones
                 if let Ok(rd) = fs::read_dir(&build_dir) {
                     let prefix = format!("{stem}_");
+                    let exact = format!("{stem}{suffix}");
                     for ent in rd.flatten() {
                         let name = ent.file_name();
                         let s = name.to_string_lossy();
-                        if (s.starts_with(&prefix) || s == format!("{stem}.exe"))
-                            && s.ends_with(".exe")
-                        {
+                        let is_seq_bin = s
+                            .strip_prefix(&prefix)
+                            .and_then(|rest| rest.strip_suffix(suffix))
+                            .is_some_and(|digits| {
+                                !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+                            });
+                        if s == exact || is_seq_bin {
                             let _ = fs::remove_file(ent.path());
                         }
                     }
                 }
                 let seq = BUILD_SEQ.fetch_add(1, Ordering::Relaxed);
-                build_dir.join(format!("{stem}_{seq}.exe"))
+                build_dir.join(format!("{stem}_{seq}{suffix}"))
             };
 
             let compiler = if is_c { &tc.gcc_path } else { &tc.gxx_path };
@@ -388,11 +406,10 @@ impl CppEngine {
                 "-fmessage-length=0",
                 "-fno-diagnostics-show-caret",
                 "-fdiagnostics-color=never",
-                "-static",
-                "-static-libgcc",
-                "-static-libstdc++",
                 "-pthread",
             ]);
+            #[cfg(windows)]
+            cmd.args(["-static", "-static-libgcc", "-static-libstdc++"]);
 
             if project_files.len() > 1 {
                 for pf in &project_files {
@@ -403,16 +420,21 @@ impl CppEngine {
             }
 
             // Auto-link common Win32 libs referenced in includes so beginners never hit cryptic linker errors
-            let lower_src = source_text.to_ascii_lowercase();
-            if lower_src.contains("winsock") {
-                cmd.arg("-lws2_32");
+            #[cfg(windows)]
+            {
+                let lower_src = source_text.to_ascii_lowercase();
+                if lower_src.contains("winsock") {
+                    cmd.arg("-lws2_32");
+                }
+                if lower_src.contains("gl/gl.h") || lower_src.contains("gl/glu.h") {
+                    cmd.args(["-lopengl32", "-lgdi32"]);
+                }
+                if lower_src.contains("mmsystem.h") {
+                    cmd.arg("-lwinmm");
+                }
             }
-            if lower_src.contains("gl/gl.h") || lower_src.contains("gl/glu.h") {
-                cmd.args(["-lopengl32", "-lgdi32"]);
-            }
-            if lower_src.contains("mmsystem.h") {
-                cmd.arg("-lwinmm");
-            }
+            #[cfg(not(windows))]
+            let _ = source_text;
             cmd.arg("-o").arg(&out_exe);
 
             let (success, logs, diagnostics) = match cmd.output() {
@@ -602,21 +624,19 @@ mod tests {
         let Some(tc) = CppToolchain::discover() else {
             return;
         };
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
         let tmp = std::env::temp_dir().join("cowcode_unit_test_cpp.cpp");
-        let exe = std::env::temp_dir().join("cowcode_unit_test_cpp.exe");
+        let exe = std::env::temp_dir().join(format!("cowcode_unit_test_cpp{suffix}"));
         let _ = fs::write(
             &tmp,
             "#include <iostream>\nint main(){ std::cout << \"ok\"; return 0; }\n",
         );
         let mut cmd = Command::new(&tc.gxx_path);
         tc.apply_env(&mut cmd);
+        cmd.arg("-std=c++20");
+        #[cfg(windows)]
+        cmd.args(["-static", "-static-libgcc", "-static-libstdc++"]);
         let out = cmd
-            .args([
-                "-std=c++20",
-                "-static",
-                "-static-libgcc",
-                "-static-libstdc++",
-            ])
             .arg(&tmp)
             .arg("-o")
             .arg(&exe)

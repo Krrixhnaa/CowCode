@@ -1,0 +1,88 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libgl1-mesa-dev \
+            libwayland-dev \
+            pkg-config \
+            g++
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Linux archive
+        run: |
+          mkdir -p dist/CowCode-linux-x64
+          cp target/release/cowcode dist/CowCode-linux-x64/cowcode
+          chmod +x dist/CowCode-linux-x64/cowcode
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md dist/CowCode-linux-x64/
+          tar -czf CowCode-linux-x64.tar.gz -C dist CowCode-linux-x64
+
+      - name: Upload Linux build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CowCode-linux-x64
+          path: CowCode-linux-x64.tar.gz
+
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Windows archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\CowCode | Out-Null
+          Copy-Item target\release\cowcode.exe dist\CowCode\cowcode.exe
+          Copy-Item README.md, LICENSE, THIRD_PARTY_NOTICES.md dist\CowCode\
+          Compress-Archive -Path dist\CowCode -DestinationPath CowCode-windows-x64.zip -Force
+
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CowCode-windows-x64
+          path: CowCode-windows-x64.zip

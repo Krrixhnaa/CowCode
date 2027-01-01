@@ -18,20 +18,40 @@ use std::thread;
 pub enum ShellKind {
     PowerShell,
     Cmd,
+    Bash,
+    Sh,
 }
 
 impl ShellKind {
+    pub fn default_for_os() -> Self {
+        if cfg!(windows) {
+            Self::PowerShell
+        } else {
+            Self::Bash
+        }
+    }
+
+    pub fn secondary_for_os() -> Self {
+        if cfg!(windows) {
+            Self::Cmd
+        } else {
+            Self::Sh
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::PowerShell => "powershell",
             Self::Cmd => "cmd",
+            Self::Bash => "bash",
+            Self::Sh => "sh",
         }
     }
 
     pub fn icon(self) -> char {
         match self {
             Self::PowerShell => codicon::TERMINAL_POWERSHELL,
-            Self::Cmd => codicon::TERMINAL_CMD,
+            Self::Cmd | Self::Bash | Self::Sh => codicon::TERMINAL_CMD,
         }
     }
 }
@@ -91,11 +111,24 @@ impl TerminalSession {
             })
             .map_err(|e| format!("Failed to open PTY: {e}"))?;
 
-        let exe = match shell {
-            ShellKind::PowerShell => "powershell.exe",
-            ShellKind::Cmd => "cmd.exe",
+        let (exe, title) = match shell {
+            ShellKind::PowerShell => ("powershell.exe".to_string(), "powershell".to_string()),
+            ShellKind::Cmd => ("cmd.exe".to_string(), "cmd".to_string()),
+            ShellKind::Bash => {
+                let sh = std::env::var("SHELL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "bash".to_string());
+                let name = Path::new(&sh)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("bash")
+                    .to_string();
+                (sh, name)
+            }
+            ShellKind::Sh => ("/bin/sh".to_string(), "sh".to_string()),
         };
-        let mut cmd = CommandBuilder::new(exe);
+        let mut cmd = CommandBuilder::new(&exe);
         if shell == ShellKind::PowerShell {
             cmd.arg("-NoLogo");
         }
@@ -188,7 +221,7 @@ impl TerminalSession {
 
         Ok(Self {
             id,
-            title: shell.label().to_string(),
+            title,
             shell,
             parser,
             writer: writer_arc,
@@ -292,7 +325,7 @@ impl TerminalManager {
 
     pub fn ensure_session(&mut self, cwd: Option<&Path>, ctx: egui::Context) {
         if self.sessions.is_empty() && !self.user_closed_all {
-            self.new_session(ShellKind::PowerShell, cwd, ctx);
+            self.new_session(ShellKind::default_for_os(), cwd, ctx);
         }
     }
 
@@ -357,11 +390,16 @@ impl TerminalManager {
                         .size(12.5)
                         .color(theme.muted_fg),
                 );
-                if ui.button("+ PowerShell").clicked() {
-                    self.new_session(ShellKind::PowerShell, cwd, ui.ctx().clone());
+                let (primary_lbl, secondary_lbl) = if cfg!(windows) {
+                    ("+ PowerShell", "+ Command Prompt")
+                } else {
+                    ("+ Shell", "+ sh")
+                };
+                if ui.button(primary_lbl).clicked() {
+                    self.new_session(ShellKind::default_for_os(), cwd, ui.ctx().clone());
                 }
-                if ui.button("+ Command Prompt").clicked() {
-                    self.new_session(ShellKind::Cmd, cwd, ui.ctx().clone());
+                if ui.button(secondary_lbl).clicked() {
+                    self.new_session(ShellKind::secondary_for_os(), cwd, ui.ctx().clone());
                 }
             });
             return;
@@ -483,21 +521,26 @@ impl TerminalManager {
         ) {
             clear_active = true;
         }
-        if side_header_btn(
-            &mut act_ui,
-            theme,
-            &format!("{} CMD", codicon::TERMINAL_CMD),
-            "New Command Prompt",
-        ) {
-            self.new_session(ShellKind::Cmd, cwd, ui.ctx().clone());
+        let (sec_btn, sec_tip, pri_btn, pri_tip) = if cfg!(windows) {
+            (
+                format!("{} CMD", codicon::TERMINAL_CMD),
+                "New Command Prompt",
+                format!("{} PS", codicon::PLUS),
+                "New PowerShell Terminal",
+            )
+        } else {
+            (
+                format!("{} sh", codicon::TERMINAL_CMD),
+                "New POSIX Shell (sh)",
+                format!("{} Shell", codicon::PLUS),
+                "New Default Terminal",
+            )
+        };
+        if side_header_btn(&mut act_ui, theme, &sec_btn, sec_tip) {
+            self.new_session(ShellKind::secondary_for_os(), cwd, ui.ctx().clone());
         }
-        if side_header_btn(
-            &mut act_ui,
-            theme,
-            &format!("{} PS", codicon::PLUS),
-            "New PowerShell Terminal",
-        ) {
-            self.new_session(ShellKind::PowerShell, cwd, ui.ctx().clone());
+        if side_header_btn(&mut act_ui, theme, &pri_btn, pri_tip) {
+            self.new_session(ShellKind::default_for_os(), cwd, ui.ctx().clone());
         }
 
         if let Some(k) = kill_target {
@@ -1066,6 +1109,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn conpty_dsr_unlocks_and_runs_powershell_cleanly() {
@@ -1084,5 +1128,26 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         assert!(saw, "ConPTY did not output queued command result");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_pty_spawns_and_runs_shell_cleanly() {
+        assert_eq!(ShellKind::default_for_os().label(), "bash");
+        let ctx = egui::Context::default();
+        let sess = TerminalSession::spawn(1, ShellKind::Sh, None, ctx).unwrap();
+        sess.send_line("echo COW_TERM_OK");
+        let start = std::time::Instant::now();
+        let mut saw = false;
+        while start.elapsed().as_millis() < 3500 {
+            if let Ok(p) = sess.parser.lock()
+                && p.screen().contents().contains("COW_TERM_OK")
+            {
+                saw = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(saw, "Unix PTY did not output queued command result");
     }
 }

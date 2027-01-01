@@ -21,7 +21,7 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1380.0, 870.0])
             .with_min_inner_size([740.0, 500.0])
             .with_decorations(false)
-            .with_transparent(true)
+            .with_transparent(cfg!(windows))
             .with_icon(icon),
         renderer: eframe::Renderer::Glow,
         ..Default::default()

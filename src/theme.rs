@@ -198,7 +198,7 @@ impl VsTheme {
     }
 
     pub fn clear_rgba(&self, enable_liquid_glass: bool) -> [f32; 4] {
-        if self.is_glass && enable_liquid_glass {
+        if cfg!(windows) && self.is_glass && enable_liquid_glass {
             // Let Windows 11 Acrylic compositor provide translucent frosted blur behind panels
             [0.0, 0.0, 0.0, 0.0]
         } else {

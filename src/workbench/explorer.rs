@@ -894,9 +894,22 @@ impl ExplorerState {
                                             .copy_text(entry_path.to_string_lossy().into_owned());
                                         ui.close();
                                     }
+                                    #[cfg(windows)]
                                     if ui.button("Reveal in File Explorer").clicked() {
                                         let _ = std::process::Command::new("explorer.exe")
                                             .arg(format!("/select,{}", entry_path.display()))
+                                            .spawn();
+                                        ui.close();
+                                    }
+                                    #[cfg(not(windows))]
+                                    if ui.button("Open Containing Folder").clicked() {
+                                        let folder = if entry_is_dir {
+                                            entry_path.as_path()
+                                        } else {
+                                            entry_path.parent().unwrap_or(entry_path.as_path())
+                                        };
+                                        let _ = std::process::Command::new("xdg-open")
+                                            .arg(folder)
                                             .spawn();
                                         ui.close();
                                     }
