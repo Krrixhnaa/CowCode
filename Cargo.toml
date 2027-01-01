@@ -1,0 +1,30 @@
+[package]
+name = "cowcode"
+version = "0.2.0"
+edition = "2024"
+description = "CowCode — Fast native Rust code studio with Liquid Glass UI, smooth animations, and inbuilt C/C++ compiler"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["clipboard", "glow", "links"] }
+egui = "0.38.1"
+raw-window-handle = "0.6.2"
+ropey = "1.6.1"
+syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
+portable-pty = "0.9.0"
+vt100 = "0.18.1"
+rfd = "0.18.0"
+ignore = "0.4.35"
+similar = "3.3.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+regex = "1.13.2"
+dirs = "7.0.0"
+arboard = "3.7.0"
+toml = "1.2.3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
